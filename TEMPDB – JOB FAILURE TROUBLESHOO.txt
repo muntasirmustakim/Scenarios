@@ -1,0 +1,292 @@
+📄 TEMPDB – JOB FAILURE TROUBLESHOOTING CHECKLIST (FULL .TXT FORMAT)
+===============================================================
+          SQL JOB FAILING DUE TO TEMDB SPACE ISSUE
+            COMPLETE STEP-BY-STEP TROUBLESHOOTING
+===============================================================
+
+
+===========================
+🟦 STEP 1 – CHECK JOB ERROR
+===========================
+
+1. Open SSMS → connect to the server.
+2. Go to SQL Server Agent → Jobs.
+3. Right-click the failed job → View History.
+4. Expand the failed step → read the Message.
+
+Common errors:
+- "Could not allocate space for object ... in database 'tempdb' because the 'PRIMARY' filegroup is full."
+- Error 1101 or 1105 mentioning tempdb.
+
+Action:
+- Take a screenshot or copy the message text for evidence.
+
+
+=================================================
+🟦 STEP 2 – CHECK IF THE DISK ITSELF IS OUT OF SPACE
+=================================================
+
+Run:
+EXEC master.dbo.xp_fixeddrives;
+
+Look for:
+- The drive where TempDB lives (T:, E:, etc.)
+- Free MB value
+
+If Free MB is low:
+→ Disk is full, not just TempDB.
+
+Next actions:
+- Ask Windows/Storage team to free space.
+- Remove logs/backups on that drive.
+- Move TempDB to new drive if needed.
+
+Continue to Step 3.
+
+
+=======================================================
+🟦 STEP 3 – CHECK TEMDB CURRENT SIZE & AUTOGROWTH SETTINGS
+=======================================================
+
+Run:
+SELECT 
+    name,
+    size_mb = size * 8 / 1024,
+    max_size_mb = CASE WHEN max_size = -1 THEN -1 ELSE max_size * 8 / 1024 END,
+    growth_mb = CASE WHEN is_percent_growth = 1 THEN growth ELSE growth * 8 / 1024 END,
+    is_percent_growth,
+    physical_name
+FROM sys.master_files
+WHERE database_id = 2;
+
+Check:
+- size_mb (current file sizes)
+- max_size_mb (if max_size != -1 → hard limit hit)
+- growth_mb (too small? 1MB? 64MB?)
+- is_percent_growth (10% growth is BAD)
+
+If max_size_mb reached:
+→ TempDB can't grow even if disk has space.
+
+
+=========================================
+🟦 STEP 4 – CHECK WHAT IS FILLING TEMDB
+=========================================
+
+Run:
+USE tempdb;
+GO
+SELECT 
+    SUM(user_object_reserved_page_count) * 8 AS UserObjects_KB,
+    SUM(internal_object_reserved_page_count) * 8 AS InternalObjects_KB,
+    SUM(version_store_reserved_page_count) * 8 AS VersionStore_KB,
+    SUM(unallocated_extent_page_count) * 8 AS FreeSpace_KB
+FROM sys.dm_db_file_space_usage;
+
+Interpret result:
+- UserObjects_KB high → #temp tables, table variables
+- InternalObjects_KB high → worktables (sorts, hash joins)
+- VersionStore_KB high → snapshot isolation / RCSI
+- FreeSpace_KB low → TempDB is full
+
+
+=================================================
+🟦 STEP 5 – FIND WHICH SESSION OR QUERY IS USING TEMDB
+=================================================
+
+----------------------------
+5.1 Top tempdb-consuming sessions
+----------------------------
+USE tempdb;
+GO
+SELECT 
+    tsu.session_id,
+    tsu.request_id,
+    (tsu.user_objects_alloc_page_count + tsu.internal_objects_alloc_page_count) * 8 AS Allocated_KB,
+    (tsu.user_objects_dealloc_page_count + tsu.internal_objects_dealloc_page_count) * 8 AS Deallocated_KB,
+    r.status,
+    r.command,
+    r.blocking_session_id,
+    r.wait_type,
+    SUBSTRING(st.text, (r.statement_start_offset/2) + 1,
+                     ((CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(st.text)
+                       ELSE r.statement_end_offset END - r.statement_start_offset)/2) + 1) AS statement_text
+FROM sys.dm_db_task_space_usage tsu
+JOIN sys.dm_exec_requests r ON tsu.session_id = r.session_id
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) st
+ORDER BY Allocated_KB DESC;
+
+Top rows = biggest TempDB consumers.
+
+
+----------------------------
+5.2 Check version store usage
+----------------------------
+SELECT 
+    database_id,
+    version_store_reserved_page_count * 8 AS VersionStore_KB
+FROM sys.dm_tran_version_store_space_usage;
+
+----------------------------
+5.3 Find long-running snapshot transactions
+----------------------------
+SELECT 
+    at.transaction_id,
+    at.name,
+    at.transaction_begin_time,
+    DATEDIFF(MINUTE, at.transaction_begin_time, GETDATE()) AS ElapsedMinutes,
+    s.session_id,
+    s.login_name
+FROM sys.dm_tran_active_snapshot_database_transactions at
+JOIN sys.dm_exec_sessions s ON at.session_id = s.session_id
+ORDER BY ElapsedMinutes DESC;
+
+
+
+==================================================
+🟦 STEP 6 – SHORT-TERM ACTION (FIX TO RUN JOB AGAIN)
+==================================================
+
+-----------------------------------------
+SCENARIO A – DISK HAS SPACE BUT TEMDB HIT MAX SIZE
+-----------------------------------------
+
+Increase TempDB size and growth:
+
+USE master;
+GO
+ALTER DATABASE tempdb 
+MODIFY FILE (NAME = tempdev, SIZE = 10GB, MAXSIZE = UNLIMITED, FILEGROWTH = 512MB);
+
+Repeat for:
+- tempdb2
+- tempdb3
+- tempdb4
+
+Then rerun the job.
+
+
+-----------------------------------------
+SCENARIO B – DISK IS FULL
+-----------------------------------------
+
+1. Ask infra/Windows team to:
+   - Delete old LOG/backup files
+   - Add storage
+   - Extend drive
+
+2. DBA options:
+   - Move TempDB to another drive:
+
+USE master;
+GO
+ALTER DATABASE tempdb MODIFY FILE (NAME = tempdev, FILENAME = 'T:\TempDB\tempdb.mdf');
+ALTER DATABASE tempdb MODIFY FILE (NAME = tempdb2, FILENAME = 'T:\TempDB\tempdb2.ndf');
+
+REQUIRES SQL RESTART.
+
+
+-----------------------------------------
+SCENARIO C – ONE SESSION IS USING MASSIVE TEMDB
+-----------------------------------------
+
+1. Verify with app or team.
+2. Kill the session:
+
+KILL <session_id>;
+
+3. Check free space:
+
+USE tempdb;
+GO
+SELECT SUM(unallocated_extent_page_count) * 8 AS FreeSpace_KB
+FROM sys.dm_db_file_space_usage;
+
+4. Rerun the job.
+
+
+
+=====================================================
+🟦 STEP 7 – MEDIUM-TERM FIXES (PREVENT FUTURE FAILURES)
+=====================================================
+
+-------------------------
+7.1 Add multiple TempDB data files
+-------------------------
+Equal sizes and growth:
+
+USE master;
+GO
+ALTER DATABASE tempdb 
+MODIFY FILE (NAME = tempdev, SIZE = 10GB, FILEGROWTH = 512MB);
+
+ALTER DATABASE tempdb 
+ADD FILE (NAME = tempdb2, FILENAME = 'T:\TempDB\tempdb2.ndf', SIZE = 10GB, FILEGROWTH = 512MB);
+
+ALTER DATABASE tempdb 
+ADD FILE (NAME = tempdb3, FILENAME = 'T:\TempDB\tempdb3.ndf', SIZE = 10GB, FILEGROWTH = 512MB);
+
+ALTER DATABASE tempdb 
+ADD FILE (NAME = tempdb4, FILENAME = 'T:\TempDB\tempdb4.ndf', SIZE = 10GB, FILEGROWTH = 512MB);
+
+
+-------------------------
+7.2 Tune the failing job workload
+-------------------------
+
+Most TempDB-heavy operations:
+- SELECT INTO #temp with millions of rows
+- ORDER BY / GROUP BY / DISTINCT
+- HASH JOIN (missing indexes)
+- SORT_IN_TEMPDB = ON during index rebuild
+
+Fix:
+- Add missing indexes
+- Batch processing
+- Reduce SELECT * INTO
+- Run heavy operations off-peak
+
+
+
+=====================================================
+🟦 STEP 8 – OPTIONAL: SHRINK TEMDB (EMERGENCY ONLY)
+=====================================================
+
+USE tempdb;
+GO
+DBCC SHRINKFILE (tempdev, 10240);  -- 10GB target
+
+Repeat for other TempDB files.
+
+ONLY DO THIS IF:
+- You already cleared TempDB consumers
+- You know normal TempDB steady-state size
+- Ideally after SQL restart
+
+
+==========================================
+🟦 STEP 9 – RERUN JOB + DOCUMENT IN SERVICENOW
+==========================================
+
+1. Right-click job → Start Job at Step…
+2. Monitor.
+3. Confirm success.
+4. Take screenshot for evidence.
+
+Example worknote:
+
+Analysis:
+Job failed due to insufficient space in tempdb (PRIMARY filegroup full). Error confirmed in job history and TempDB usage DMVs.
+
+Action Taken:
+- Validated disk space and TempDB file configuration
+- Adjusted TempDB size/maxsize/autogrowth
+- Verified TempDB free space
+- Reran the job successfully
+
+Result:
+Job completed successfully. No further errors reported.
+
+===============================================================
+END OF DOCUMENT
+===============================================================

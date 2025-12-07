@@ -1,0 +1,624 @@
+ – ANY Job Failed
+
+Before diving into specific errors, for ANY job failure:
+
+Check Job History
+
+SSMS → SQL Server Agent → Jobs → right-click job → View History
+
+Expand the failed step, copy the exact error text.
+
+Check SQL Agent error log (for Agent/service issues)
+
+SSMS → SQL Server Agent → Error Logs
+
+Or SQLAGENT.OUT file on disk.
+
+Check if the failure is:
+
+Only this job?
+
+All jobs?
+
+Only after failover / reboot / change?
+
+That tells you where to look next.
+=====================================================================================
+🟥 1. SQL Server Agent Service–Level Problems
+🔍 Symptoms
+
+Jobs show status “Not running” and never start at their scheduled times.
+
+When you try to manually start a job:
+
+The SQLServerAgent is not currently running so it cannot be notified of this action.
+
+🧪 What to Check
+
+On server → Services.msc
+
+Is SQL Server Agent (MSSQLSERVER) status = Running?
+
+In SSMS →
+
+Icon for SQL Server Agent has a red cross? → It’s stopped.
+
+SQLAgent log:
+
+SSMS → SQL Server Agent → Error Logs → open latest log.
+
+Look for messages like:
+
+“Unable to connect to server”
+
+“Login failed for user …”
+
+“msdb is not available”
+
+🛠 Quick Fix
+
+Start SQL Server Agent service.
+
+If it fails to start:
+
+Check service account password (maybe changed in AD).
+
+Try starting from SSMS / Configuration Manager and read the detailed error.
+
+🧱 Long-Term Fix
+
+Set startup type = Automatic.
+
+Use a service account (domain or gMSA) with:
+
+Login to SQL instance.
+
+“Log on as a service” right in Windows.
+
+Monitor SQL Agent service via monitoring tool.
+
+📝 Worknote snippet
+
+Job failed because SQL Server Agent service was not running. Verified in Services.msc and SQLAGENT.OUT. Started SQL Server Agent and re-executed the job successfully.
+=====================================================================================================================
+🟦 2. Login / Security / Permissions Issues
+2.1 Job owner login issues
+🔍 Symptoms
+
+Job shows “Failed” immediately.
+
+Error in history:
+
+The owner (Domain\User) of job JobName does not have server access.
+
+🧪 Check
+
+In SSMS → Job Properties → Owner.
+
+Check if that login still exists:
+
+SELECT name, is_disabled 
+FROM sys.server_principals 
+WHERE name = 'Domain\User';
+
+🛠 Quick Fix
+
+Change job owner to sa (or a valid sysadmin login):
+
+EXEC msdb.dbo.sp_update_job
+     @job_name = N'YourJobName',
+     @owner_login_name = N'sa';
+
+🧱 Long-Term Fix
+
+Standardize: All system/maintenance jobs owned by sa.
+
+Do not use personal Windows accounts as job owners.
+
+📝 Worknote
+
+Job failed because the owner login no longer had access. Updated job owner to ‘sa’ and reran job successfully.
+
+2.2 Step fails: “Login failed for user …”
+🔍 Symptoms
+
+In job history message:
+
+Login failed for user 'AppUser'. Reason: Could not find a login matching the name provided.
+
+🧪 Check
+
+Verify login exists:
+
+SELECT name 
+FROM sys.server_principals 
+WHERE name = 'AppUser';
+
+
+If job connects to another server (linked server, SSIS) → check that target server too.
+
+🛠 Quick Fix
+
+Create the missing login:
+
+CREATE LOGIN [AppUser] 
+WITH PASSWORD = 'StrongPasswordHere';
+
+
+Give it minimum permissions needed.
+
+🧱 Long-Term Fix
+
+Use AD service accounts rather than individual user logins for agents/ETL.
+
+Maintain a runbook of which jobs use which logins.
+==========================================================================================================
+2.3 Proxy / Credential problems (SSIS/CmdExec/PowerShell)
+🔍 Symptoms
+
+Error:
+
+“The job failed. The owner of job does not have permission to run the proxy.”
+
+“The process could not be created for step … (reason: Access is denied).”
+
+🧪 Check
+
+SSMS → SQL Server Agent → Proxies
+
+Is a proxy mapped to the correct subsystem (SSIS / CmdExec / PowerShell)?
+
+Does proxy credential have rights to filesystem / shares?
+
+🛠 Quick Fix
+
+Create credential:
+
+CREATE CREDENTIAL ETL_Cred WITH IDENTITY = 'DOMAIN\svc_etl', SECRET = 'password';
+
+
+Create proxy and assign to subsystem.
+
+Assign job step to use that proxy.
+
+🧱 Long-Term Fix
+
+Use one standard ETL service account per environment.
+
+Document which jobs use which proxy.
+======================================================================================================
+🟫 3. Job Step Errors (T-SQL, SSIS, PowerShell, CmdExec)
+3.1 T-SQL: Syntax / context / missing object
+🔍 Symptoms
+
+Job step = “Transact-SQL script (T-SQL)”.
+
+History shows:
+
+“Incorrect syntax near …”
+
+“Invalid object name ‘TableX’”
+
+🧪 Check
+
+Copy the job step command.
+
+Open SSMS → New Query → paste.
+
+Check if USE context is correct.
+
+🛠 Quick Fix
+
+Add USE DatabaseName; at top of step.
+
+Fix syntax or object names.
+
+If object in different DB → fully qualify: Database.schema.Table.
+
+🧱 Long-Term Fix
+
+Keep job steps small and simple.
+
+Complex code → stored procedure in DB, job only calls EXEC dbo.MyProc.
+===========================================================================================================
+3.2 SSIS package fails in job but works in SSDT / SSMS
+🔍 Symptoms
+
+Run package manually = OK.
+
+Run via Agent job = FAIL.
+
+Errors like:
+
+Cannot access file/path.
+
+Login failed to SQL/Oracle.
+
+The step failed with error code 0xC0202009.
+
+🧪 Check
+
+In job step:
+
+How is the package executed? (SQL Server, File system, SSIS catalog).
+
+Which Run as is used? (SQL Server Agent Service Account or proxy?)
+
+Compare that account’s permissions vs your own.
+
+🛠 Quick Fix
+
+Run SSIS step using a proxy mapped to a domain service account that has:
+
+Access to source/destination DBs.
+
+Access to file shares.
+
+For SSIS Catalog (SSISDB), check environment references and connection managers.
+
+🧱 Long-Term Fix
+
+Standardize SSIS runtime via SSIS Catalog.
+
+Ensure all external access is via service accounts with stable permissions.
+===============================================================================================================
+3.3 PowerShell job step fails
+🔍 Symptoms
+
+Errors about Invoke-Sqlcmd not recognized, or execution policy issues.
+
+🛠 Quick Fix
+
+In the PowerShell script:
+
+Import-Module SqlServer
+
+
+Ensure the SQL Agent service account (or proxy) has permissions on remote servers/files.
+
+Set execution policy (done by Windows admin usually):
+
+Set-ExecutionPolicy RemoteSigned
+==============================================================================================================
+3.4 CmdExec job step fails (“Access is denied”)
+🔍 Explanation
+
+SQL Agent service account (or proxy) is what actually runs the .cmd / .bat.
+
+🧪 Check
+
+Does that account have:
+
+NTFS permissions to script path?
+
+Permissions on folders it needs to read/write?
+
+🛠 Fix
+
+Grant Modify permissions on required folders.
+
+Run job step as CmdExec proxy.
+========================================================================================================
+🟨 4. Disk / Storage / Filesystem Issues
+4.1 Disk running out of space – backup & other jobs fail
+🔍 Symptoms
+
+Errors:
+
+Operating system error 112 (There is not enough space on the disk).
+
+Backup job fails at same time other jobs fail.
+
+🧪 Check
+
+On SQL Server:
+
+EXEC master.dbo.xp_fixeddrives;
+
+
+See which drive is nearly 0 MB free.
+
+🛠 Quick Fix
+
+Clean old backup files.
+
+Move non-critical files to another drive.
+
+Temporarily redirect job output or backup to a different drive.
+
+🧱 Long-Term Fix
+
+Implement backup retention policy and scheduled cleanup.
+
+Ensure drives have monitoring and alerts.
+===============================================================================================
+4.2 Log file full – jobs modifying data start failing
+🔍 Symptoms
+
+Error:
+
+The transaction log for database 'DBName' is full due to 'LOG_BACKUP'.
+
+🧪 Check
+SELECT name, log_reuse_wait_desc
+FROM sys.databases
+WHERE name = 'DBName';
+
+
+If LOG_BACKUP → log isn’t being backed up.
+
+🛠 Quick Fix
+
+Take a log backup:
+
+BACKUP LOG [DBName] TO DISK = 'X:\Backups\DBName_log.trn';
+
+
+If stuck due to other log_reuse_wait (e.g. ACTIVE_TRANSACTION) → find and resolve long transactions.
+
+🧱 Long-Term Fix
+
+Make sure log backup job is enabled and running frequently (e.g., every 15 min).
+
+Use reasonable log file size and growth (512MB+).
+=================================================================================================================
+🟥 5. TempDB-Related Job Failures (Very Common)
+
+You already have detailed TempDB text, but let’s summarize with job context:
+
+🔍 Typical Error
+
+Could not allocate space for object ... in database 'tempdb' because the 'PRIMARY' filegroup is full.
+
+🧪 Check
+
+Job history → confirm error refers to tempdb.
+
+Check TempDB usage:
+
+USE tempdb;
+SELECT 
+    SUM(user_object_reserved_page_count)*8 AS UserObjectsKB,
+    SUM(internal_object_reserved_page_count)*8 AS InternalKB,
+    SUM(version_store_reserved_page_count)*8 AS VersionStoreKB,
+    SUM(unallocated_extent_page_count)*8 AS FreeSpaceKB
+FROM sys.dm_db_file_space_usage;
+
+
+Check sessions using most TempDB (as in previous response).
+
+🛠 Quick Fix
+
+If disk OK but TempDB hit max size → increase file size & autogrowth.
+
+If disk full → free space or move TempDB to bigger drive.
+
+Kill specific runaway session if job is blocked by another heavy query.
+
+🧱 Long-Term Fix
+
+Configure TempDB with:
+
+Multiple equal data files.
+
+Adequate initial size.
+
+Fixed growth (512MB or 1GB, not 1MB/10%).
+
+Tune jobs that rely heavily on #temp or large sorts.
+===============================================================================================
+🟦 6. Blocking / Deadlocks Affecting Jobs
+6.1 Job fails due to timeouts / blocking
+🔍 Symptoms
+
+Error messages like:
+
+Lock request timeout period exceeded.
+Transaction (Process ID xx) was deadlocked on resources...
+
+🧪 Check
+
+Find blocking in real time:
+
+SELECT 
+    r.session_id,
+    r.blocking_session_id,
+    r.wait_type,
+    r.wait_time,
+    DB_NAME(r.database_id) AS database_name,
+    t.text AS query_text
+FROM sys.dm_exec_requests r
+CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE r.blocking_session_id <> 0
+ORDER BY r.wait_time DESC;
+
+🛠 Quick Fix
+
+Identify the top blocking_session_id and what it is doing.
+
+If it’s a long-running ad-hoc query or non-critical job → kill that session (with approval):
+
+KILL <SPID>;
+
+🧱 Long-Term Fix
+
+Add missing indexes to reduce lock duration.
+
+Break big transactions into smaller batches.
+
+Run heavy jobs during off-peak hours.
+
+Implement proper transaction scoping (short transactions).
+==========================================================================================================
+6.2 Deadlock in job
+🔍 Explanation
+
+Two sessions hold locks on different resources and want each other’s lock.
+
+🧪 Check
+
+Use Extended Events or Trace to capture deadlock graph.
+
+See victim process and resources involved.
+
+🛠 Fix
+
+Ensure queries access tables in same order across procedures.
+
+Add indexing on join/filter columns to minimize lock time.
+
+In some cases, use READ_COMMITTED_SNAPSHOT.
+===============================================================================================================
+🟫 7. Backup / Restore Job Failures
+7.1 Backup job failing
+ Common causes
+
+Disk full
+
+Path invalid
+
+Service account lacks permission
+
+Backup target path changed
+
+ Check
+
+Job history message.
+
+Try running the exact BACKUP command manually.
+
+Check if folder exists and is writable by SQL Service account.
+
+ Quick Fix
+
+Correct path or permissions.
+
+Free disk space.
+
+Adjust backup compression to reduce space.
+
+ Long-Term Fix
+
+Standardize backup path structure, e.g. E:\SQLBackups\<Instance>\<DB>.
+
+Ensure backup drives monitored & rotated.
+========================================================================================================
+7.2 Restore job failing
+ Common causes
+
+Database in use.
+
+Wrong RESTORE sequence (e.g., trying log restore after full with recovery).
+
+Missing backup file in chain.
+
+ Check
+
+Error in history
+
+Check active connections:
+
+SELECT session_id, login_name, host_name, program_name 
+FROM sys.dm_exec_sessions 
+WHERE database_id = DB_ID('DBName');
+
+🛠 Quick Fix
+
+Put DB in SINGLE_USER:
+
+ALTER DATABASE [DBName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+
+
+Run restore.
+
+Set back to multi user:
+
+ALTER DATABASE [DBName] SET MULTI_USER;
+=================================================================================================
+ 8. Log Shipping / Replication / AlwaysOn Job Failures
+8.1 Log Shipping jobs (Backup / Copy / Restore)
+
+Each log shipping LS job can fail for different reasons.
+
+You already have LS runbook, but quick recap:
+
+Backup job fails → DB not in FULL, disk full, log full.
+
+Copy job fails → UNC path/permissions.
+
+Restore job fails → Missing file, broken LSN chain, DB online.
+========================================================================================
+8.2 AlwaysOn & jobs on secondary
+ Typical error
+
+The target database is in an availability group and is currently not accessible for queries. The database is in a read-only state.
+
+🛠 Fix
+
+In job step, protect logic:
+
+IF sys.fn_hadr_is_primary_replica('DBName') = 1
+BEGIN
+    -- Real job code
+END
+ELSE
+BEGIN
+    PRINT 'DB is not primary, job skipped.';
+END
+========================================================================================
+ 9. Scheduling / Agent Configuration Issues
+9.1 Job “failed” but actually never ran
+ Explanation
+
+Schedule is disabled.
+
+Job is disabled.
+
+SQL Agent not running.
+
+🧪 Check
+
+In SSMS → Job Properties → Schedules tab.
+
+Verify Enabled = Yes.
+
+Check job’s “Last Run” and “Next Run”.
+
+🛠 Fix
+
+Enable job + schedule.
+
+Start SQL Agent.
+
+Verify time zone / schedule times.
+============================================================================
+9.2 Job can’t create log/output file
+ Symptoms
+
+Step output file path set to a folder where SQL Agent account has no rights.
+
+🛠 Fix
+
+Grant Modify rights for the SQL Agent account (or proxy) to that folder.
+
+Or change output path to a safe folder.
+==============================================================================================
+ 10. Recommended Standard ServiceNow Worknote Template
+
+You can reuse this structure for ANY job failure:
+
+Analysis:
+SQL Server Agent job <JobName> failed on server <ServerName>. Reviewed job history and identified the failing step and error message: <short error text>. Further investigation showed the root cause was <TempDB full / login missing / disk full / blocking / permission / etc.>.
+
+Actions Taken:
+
+Checked job history and SQL Agent logs.
+
+Verified <what you checked: disk / TempDB / blocking / login / paths>.
+
+Performed corrective action: <increased TempDB, corrected path, updated job owner, freed disk space, etc.>.
+
+Reran the job and confirmed successful completion.
+
+Result:
+Job now completes successfully. No further errors observed. Will continue to monitor and inform application team if any recurrence occurs.

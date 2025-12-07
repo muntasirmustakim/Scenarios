@@ -1,0 +1,500 @@
+ 1️⃣ CPU-RELATED PERFORMANCE SCENARIOS
+Scenario 1: CPU 100% for 20+ minutes
+Symptoms:
+
+Server very slow.
+
+Applications timing out.
+
+SOS_SCHEDULER_YIELD wait high.
+
+Root Cause:
+
+One query doing massive parallelism / scans.
+
+Missing indexes.
+
+Fix:
+
+Run:
+
+SELECT TOP 10 * FROM sys.dm_exec_requests ORDER BY cpu_time DESC;
+
+
+Identify the heavy query → Tune or kill (with approval).
+======================================================
+Scenario 2: One SPID causes CPU Spike Every 5 Minutes
+Root Cause:
+
+Scheduled job running frequently.
+
+Expensive scalar function inside query.
+
+Fix:
+
+Change job schedule.
+
+Rewrite scalar function or convert to inline table-valued function.
+
+Add supporting indexes.
+=============================================================================
+Scenario 3: Parallelism causing CPU Stress
+
+Symptoms:
+
+High CXPACKET / CXCONSUMER waits.
+
+Fix:
+
+Lower MAXDOP to 4 or 6:
+
+EXEC sp_configure 'max degree of parallelism', 4;
+RECONFIGURE;
+
+
+Add missing indexes so SQL doesn't parallelize unnecessarily.
+=========================================================================
+ 2️⃣ MEMORY-RELATED SCENARIOS
+Scenario 4: Memory Pressure – Page Life Expectancy (PLE) dropping
+Root Cause:
+
+SQL flushing pages due to memory pressure.
+
+Bad job scanning entire tables.
+
+Fix:
+
+Add missing indexes.
+
+Check max server memory (should NOT consume 100% of RAM).
+
+Increase RAM if needed.
+==================================================================
+Scenario 5: “Insufficient Memory to run this query”
+
+Root Cause:
+
+Hash join / sort needs more memory grant.
+
+Fix:
+
+Analyze execution plan.
+
+Reduce row count.
+
+Add proper indexes so SQL doesn’t use hash join.
+=====================================================================
+Scenario 6: Memory Leak from CLR or third-party DLL
+
+Fix:
+
+Restart SQL Service (with approval).
+
+Disable or remove CLR assembly.
+
+Apply vendor patch.
+==================================================================
+ 3️⃣ I/O + DISK PERFORMANCE SCENARIOS
+Scenario 7: Disk latency above 20–30 ms
+Fix:
+
+Run:
+
+SELECT * FROM sys.dm_io_virtual_file_stats(NULL, NULL);
+
+
+If avg_read_ms or avg_write_ms > 30:
+
+Fix:
+
+Move DB files to faster SSD/NVMe.
+
+Increase autogrowth size.
+
+Remove unnecessary jobs writing huge logs.
+================================================================
+Scenario 8: Log file growing too frequently
+
+Root Cause:
+
+Autogrowth set to 1MB or 10%.
+
+Long-running transactions.
+
+Fix:
+
+ALTER DATABASE [DB] MODIFY FILE (NAME = DB_log, FILEGROWTH = 512MB);
+
+
+And commit long transactions quickly.
+=============================================================================
+Scenario 9: WRITELOG wait high
+
+Cause:
+
+Log file on slow disk.
+
+Fix:
+
+Move log to dedicated SSD.
+
+Enable instant file initialization (for data files not log).
+
+Limit large batch updates.
+===============================================================================
+ 4️⃣ BLOCKING & DEADLOCK SCENARIOS
+Scenario 10: Blocking because of missing index
+
+Fix:
+
+Identify blocker using:
+
+SELECT session_id, blocking_session_id, wait_type, wait_time
+FROM sys.dm_exec_requests
+WHERE blocking_session_id <> 0;
+
+
+Add missing nonclustered index.
+
+Rewrite query to avoid table scans.
+=================================================================
+Scenario 11: Deadlocks every 5 minutes
+
+Root Cause:
+
+Two processes updating tables in opposite order.
+
+Fix:
+
+Force consistent ordering of update statements.
+
+Add indexes on JOIN/WHERE columns.
+
+Capture deadlock graph and analyze victim query.
+=================================================================
+Scenario 12: Transaction open for many hours
+
+Fix:
+
+Locate:
+
+DBCC OPENTRAN;
+
+
+If safe → KILL SPID.
+===============================================================
+ 5️⃣ TEMPDB PERFORMANCE SCENARIOS
+
+(You already have huge detail, but adding more scenarios)
+
+Scenario 13: TempDB growing 1 GB every minute
+
+Root Cause:
+
+Bad query using SELECT INTO #temp for millions of rows.
+
+Fix:
+
+Rewrite to INSERT INTO #temp with explicit column list.
+
+Add WHERE filters.
+
+Add indexes on source tables.
+================================================================
+Scenario 14: TempDB full due to version store
+
+Cause:
+
+Snapshot isolation + long transactions.
+
+Fix:
+
+SELECT * FROM sys.dm_tran_active_snapshot_database_transactions;
+
+
+Find long-running SPID → Kill (with approval).
+====================================================================
+Scenario 15: PAGELATCH contention in TempDB
+
+Fix:
+
+Add 8 TempDB data files.
+
+Same size + growth.
+===================================================================
+6️⃣ QUERY PERFORMANCE SCENARIOS
+Scenario 16: Query suddenly slow today (but fast yesterday)
+
+Root Cause:
+
+Statistics outdated.
+
+Parameter sniffing.
+
+Plan cache changed.
+
+Fix:
+
+Update statistics:
+
+UPDATE STATISTICS TableName WITH FULLSCAN;
+
+
+Clear plan for specific query:
+
+DBCC FREEPROCCACHE(<plan_handle>);
+================================================================
+Scenario 17: Stored procedure slow only for one user
+
+Cause:
+
+Parameter sniffing.
+
+Fix options:
+
+Use OPTION(RECOMPILE) in SP.
+
+Use local variables inside SP.
+================================================================
+Scenario 18: Query using hash join instead of nested loops
+
+Fix:
+
+Add indexes on JOIN columns.
+
+Reduce row counts using filters.
+===============================================================
+ 7️⃣ INDEX / STATISTICS SCENARIOS
+Scenario 19: High logical reads
+
+Fix:
+
+Add covering index.
+
+Include frequently selected columns.
+===========================================================
+Scenario 20: Fragmented indexes
+
+Fix:
+
+ALTER INDEX ALL ON TableName REORGANIZE;
+-- OR
+ALTER INDEX ALL ON TableName REBUILD;
+=======================================================
+Scenario 21: Missing index DMVs show needed index
+
+Fix:
+Run:
+
+SELECT * FROM sys.dm_db_missing_index_details;
+
+
+Add index suggested (but remove unnecessary ones).
+========================================================
+ 8️⃣ ALWAYS ON / CLUSTER SCENARIOS
+Scenario 22: AG failover every night
+
+Root Cause:
+
+Underlying network issue.
+
+Storage latency.
+
+Backup jobs blocking HADR sync.
+
+Fix:
+
+Check cluster logs.
+
+Check sync commit waits.
+
+Check WRITELOG or HADR_SYNCHRONIZATION_WAIT.
+===================================================================
+Scenario 23: Secondary replica high redo queue
+
+Cause:
+
+Slow secondary server.
+
+Huge transaction log operations.
+
+Fix:
+
+Tune large updates.
+
+Ensure fast I/O on secondary.
+
+Break large jobs into batches.
+====================================================================
+Scenario 24: AG replica suspended
+
+Fix:
+
+ALTER DATABASE [DB] SET HADR RESUME;
+=====================================================================
+ 9️⃣ NETWORK PERFORMANCE SCENARIOS
+Scenario 25: ASYNC_NETWORK_IO wait high
+
+Cause:
+
+Application reading results slowly.
+
+Fix:
+
+Check app code.
+
+Check SSIS, ADF, or jdbc fetch size.
+
+Reduce result set size.
+======================================================================
+Scenario 26: Slow linked server query
+
+Fix:
+
+Push logic to remote server.
+
+Avoid SELECT * FROM OPENQUERY() without filters.
+
+Add proper remote indexes.
+=====================================================================
+ 🔟 MISCELLANEOUS DAILY INCIDENT SCENARIOS
+Scenario 27: Server rebooted and performance dropped
+
+Fix:
+
+Check if Trace Flags re-enabled.
+
+Check TempDB recreated with small size.
+
+Check MAXDOP and Cost Threshold reset.
+=============================================================================
+Scenario 28: Auto-growth caused performance freeze
+
+Fix:
+
+Increase file initial size.
+
+Increase autogrowth size.
+
+Enable Instant File Initialization.
+============================================================================
+Scenario 29: Job running slow only on specific days
+
+Fix:
+
+Check for concurrency: other jobs running same time.
+
+Check data volume changes.
+
+Check month-end batch windows.
+=========================================================================
+Scenario 30: SQL Service restarted – query slow
+
+Root Cause:
+
+Cold cache.
+
+Fix:
+
+Precache frequently used queries (run manually).
+
+Give some time for cache warming.
+============================================================================
+Scenario 31: Blocking due to index rebuild each night
+
+Fix:
+
+Use ONLINE=ON for rebuilds (Enterprise Edition).
+
+Or run rebuild in maintenance window only.
+============================================================================
+Scenario 32: Long-running open transactions prevent cleanup
+
+Fix:
+
+DBCC OPENTRAN;
+
+
+Kill transaction (with approval).
+=============================================================================
+Scenario 33: High WRITELOG wait due to VLFs
+
+Fix:
+
+Shrink log → regrow properly.
+
+Ensure log autogrowth is large (512MB+).
+==================================================================
+Scenario 34: SQL Agent internal deadlock
+
+Fix:
+
+Restart SQL Agent service.
+============================================================================
+Scenario 35: CPU spike due to Query Store
+
+Fix:
+
+Purge Query Store.
+
+Change to AUTO mode.
+===============================================================================
+Scenario 36: High RESOURCE_SEMAPHORE waits
+
+Cause:
+
+Memory Grant issue.
+
+Fix:
+
+Reduce query size.
+
+Add indexes.
+
+Update stats.
+================================================================================
+Scenario 37: High THREADPOOL waits
+
+Cause:
+
+Too many parallel queries.
+
+Not enough worker threads.
+
+Fix:
+
+Reduce parallelism.
+
+Tune heavy queries.
+
+Increase max worker threads (rare).
+==========================================================================
+Scenario 38: SQL Server ballooned memory not releasing
+
+Fix:
+
+Check memory pressure.
+
+Reset max server memory.
+
+Restart SQL service if required.
+==========================================================================
+Scenario 39: Query hangs due to statistics update
+
+Fix:
+
+Move auto stats update to off-peak time.
+
+Consider async stats.
+=============================================================================
+Scenario 40: File growth freeze (server hangs)
+
+Cause:
+
+Growing file on slow storage.
+
+Fix:
+
+Preallocate database size.
+
+Use large autogrowth settings.
